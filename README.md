@@ -17,7 +17,7 @@
 | **Latency** | Noticeable input lag | **Near-zero** — direct H.264/H.265 video stream |
 | **PC → Android clipboard** | Only inside supported apps | **Automatic on every `Ctrl+C`** — no keystroke needed |
 | **Clipboard focus stealing** | — | **Never steals your PC focus** (posts to scrcpy, doesn't activate it) |
-| **Clipboard while you're typing** | Can clobber input | **Typing-safe deferred queue** — holds the push until the field loses focus, never injects into your text |
+| **Clipboard while you're typing** | Can clobber input | Immediate by default; optional **`--defer-while-typing`** queue holds the push until the field loses focus |
 | **Background bloat** | Persistent service + companion apps | **Zero** — one process that exits when you close the window |
 | **Screen-off mode** | ✗ | ✓ **`Alt+O`** — mirror with the phone's own screen dark (privacy + battery) |
 | **Connection recovery** | Sometimes needs manual repair | **Auto-reconnects**, survives port changes and reboots |
@@ -30,7 +30,7 @@
 - **One-click launch** — double-click a `.bat`, no terminals or IP addresses.
 - **Smart auto-reconnect** — if the wireless ADB link drops, it finds the phone again on its own: cached endpoint → stable `:5555` → `adb mdns services`. If Wireless Debugging was switched off, it prints what to tap and keeps retrying.
 - **Automatic PC → phone clipboard** — copy text on Windows and it is already on your phone's clipboard, ready for a long-press **Paste**. No `Ctrl+V` on the PC required.
-- **Typing-safe** — the clipboard push is *deferred* while a phone text field is focused, so it can never dump text into what you're typing.
+- **Immediate by default, guard optional** — the push fires the instant you copy. If you would rather never risk pasting into a live phone text field, `--defer-while-typing` queues it until the field loses focus.
 - **Two-way clipboard** — copying on the phone still lands in your Windows clipboard.
 - **High refresh rate** — drives the mirror at up to 120 FPS on capable devices.
 - **Stay awake / screen-off** — configurable, toggled live with `Alt+O`.
@@ -123,7 +123,7 @@ Pass them to the batch file (or directly to `Phone-Link.py`):
 | Flag | Description |
 |---|---|
 | `--screen-off` | Blank the phone's own screen on launch (toggle later with `Alt+O`) |
-| `--push-anyway` | Push the clipboard even while a phone text field is focused (this pastes into it) |
+| `--defer-while-typing` | Hold clipboard pushes while the phone reports a text editor. Restores the safe-queue behaviour, but note that ColorOS 16 keeps that state alive and can stall sync. |
 | `--no-clipboard-push` | Disable automatic PC → phone clipboard entirely (scrcpy default behaviour only) |
 | `--host <ip>` | Pin the phone's IP instead of using the cached one |
 | `--max-fps <n>` | Frame-rate cap (default `120`) |
@@ -151,8 +151,10 @@ scrcpy 5.x has **no continuous PC → device clipboard mode** and **no clipboard
 This launcher closes the gap:
 
 1. It polls `GetClipboardSequenceNumber()` every 400 ms — cheap, no global hooks.
-2. On change it reads the text and posts a synthetic `Ctrl+V` **directly to scrcpy's window via `PostMessage`**. Because the window is *not activated*, **your focus is never stolen** while you're copying in an editor or browser.
-3. Before pushing, it asks the phone whether a text editor has a live input connection (`dumpsys input_method` → `mServedInputConnection`). If one is focused, the push is **held in a queue** and delivered the moment the field loses focus — so it can never inject text into your typing.
+2. On change it reads the text and posts a synthetic `Ctrl+V` **directly to scrcpy's window via `PostMessage`**. Because the window is *not activated*, **your focus is never stolen** while you're copying in an editor or browser. This was verified on hardware with scrcpy deliberately in the background — SDL3 still processes the posted key event.
+3. The push is **immediate** — no waiting, no gate. Optional hardening: `--defer-while-typing` asks the phone for a live text-input connection (`dumpsys input_method` → `mServedInputConnection`) and holds the push until it clears.
+
+> **Why the guard is opt-in:** an earlier build gated every push on `mServedInputConnection`. On ColorOS 16 that connection stays alive even when nothing is being edited, so the gate reported "typing" almost permanently and the sync silently never fired. The default was flipped after testing real devices — trusting that signal is worse than the small risk it was guarding against.
 
 Net result: **copy on the PC, then long-press → Paste on the phone, and the text is already there.**
 
@@ -165,7 +167,7 @@ Net result: **copy on the PC, then long-press → Paste on the phone, and the te
 | "Phone not reachable" loop | Turn Wireless Debugging back on (Quick Settings tile) and make sure both devices are on the same Wi-Fi. It retries automatically. |
 | Works over USB but not Wi-Fi | Run `adb tcpip 5555` again — a phone reboot clears the legacy TCP listener. |
 | Clipboard stops syncing | Check the taskbar/link log for `[clipboard] pushed …`. If nothing appears, scrcpy must be running (this launcher starts it). |
-| Text appears in the phone while typing | That's `--push-anyway`; remove the flag to restore the typing-safe queue. |
+| Text appears in the phone while typing | Expected by default — scrcpy's `Ctrl+V` also injects a PASTE. Add `--defer-while-typing` to hold pushes while an editor looks focused. |
 | `scrcpy.exe not found` | Extract the official zip so `scrcpy\scrcpy.exe` sits next to `Phone-Link.py`. |
 
 ---

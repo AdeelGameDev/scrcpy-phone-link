@@ -348,14 +348,19 @@ def connect(args, adb: Adb) -> str:
 # enable - the push has to be driven from outside.
 #
 # So we watch the Windows clipboard and post Ctrl+V straight into scrcpy's
-# window with PostMessage. That reaches scrcpy WITHOUT activating the window,
-# so your focus is never stolen mid-typing on the PC.
+# window with PostMessage. Two things were verified on real hardware:
+#   1. scrcpy/SDL3 processes the posted WM_KEYDOWN even when its window is NOT
+#      foreground, so the push never steals your PC focus or needs activation.
+#   2. The guard built on mServedInputConnection is NOT trustworthy: ColorOS 16
+#      keeps that connection alive when nothing is being edited, so trusting it
+#      silently blocks the sync in normal use.
 #
-# Ctrl+V also makes scrcpy inject a PASTE keycode. To stop that from dumping
-# text into whatever you are typing on the phone, we skip the push whenever
-# the phone reports a live text-input connection (mServedInputConnection is
-# not null). When no editor is focused the PASTE is a no-op and only the
-# clipboard gets set - exactly what we want.
+# Therefore the push is immediate by default. The optional --defer-while-typing
+# switch restores the old "hold it while an editor looks focused" behaviour for
+# people who would rather never risk pasting into a live text field.
+#
+# Note: Ctrl+V also makes scrcpy inject a PASTE keycode. With no editor focused
+# that is a no-op and only the clipboard is set - which is the normal case.
 # --------------------------------------------------------------------------
 CF_UNICODETEXT = 13
 WM_KEYDOWN, WM_KEYUP = 0x0100, 0x0101
@@ -446,19 +451,25 @@ class ClipboardPusher(threading.Thread):
     """Poll the Windows clipboard and push new text to the phone."""
 
     def __init__(self, adb, serial: str, scrcpy_pid: int,
-                 stop: threading.Event, guard: bool = True, poll: float = 0.4):
+                 stop: threading.Event, defer_while_typing: bool = False,
+                 poll: float = 0.4):
         super().__init__(daemon=True)
         self.adb = adb
         self.serial = serial
         self.pid = scrcpy_pid
         self.stop = stop
-        self.guard = guard
+        self.defer_while_typing = defer_while_typing
         self.poll = poll
         self.last_pushed: str | None = None
         self.pending: str | None = None
         self._win: Win32Clip | None = None
 
-    # -- the phone must not be mid-typing, or Ctrl+V would paste into it ----
+    # -- OPTIONAL guard: hold the push while the phone appears to be typing ---
+    # Do not trust this too much. ColorOS 16 (and several other OEM ROMs) keep
+    # mServedInputConnection alive even when no field is being edited, so the
+    # check reports "typing" almost permanently and silently blocks the sync.
+    # That is exactly why it is OFF by default and only used with
+    # --defer-while-typing.
     def phone_has_editor(self) -> bool:
         rc, out = self.adb("-s", self.serial, "shell", "dumpsys", "input_method")
         if rc != 0 or not out:
@@ -484,25 +495,28 @@ class ClipboardPusher(threading.Thread):
                 if text and text != self.last_pushed:
                     self.pending = text
 
-            # 2. try to deliver whatever is pending
+            # 2. deliver whatever is pending
             if not self.pending:
                 continue
-            now = time.monotonic()
-            if now < next_check:
-                continue
-            next_check = now + 1.5  # throttle the adb focus check
+            if self.defer_while_typing:
+                now = time.monotonic()
+                if now < next_check:
+                    continue
+                next_check = now + 1.5  # throttle the adb focus check
+                if self.phone_has_editor():
+                    # Hold it: never paste into your typing. It still lands the
+                    # moment the field loses focus.
+                    continue
             hwnd = win.find_window(self.pid)
             if not hwnd:
                 continue  # scrcpy window not up yet / already gone
-            if self.guard and self.phone_has_editor():
-                # Keep it pending: we never paste into your typing, but the
-                # clipboard still lands the moment the field loses focus.
-                continue
             if win.post_ctrl_v(hwnd):
                 say("  [clipboard] pushed %d chars to the phone clipboard"
                     % len(self.pending))
                 self.last_pushed = self.pending
                 self.pending = None
+            # On failure we deliberately keep self.pending, so the very next
+            # tick retries instead of dropping the text.
 
 
 # --------------------------------------------------------------------------
@@ -521,9 +535,10 @@ def main() -> int:
     ap.add_argument("--no-clipboard-push", dest="clip_push", action="store_false",
                     default=True,
                     help="do not auto-push PC clipboard changes to the phone")
-    ap.add_argument("--push-anyway", action="store_true",
-                    help="push even when a phone text field is focused "
-                         "(this pastes into it)")
+    ap.add_argument("--defer-while-typing", dest="defer_while_typing",
+                    action="store_true", default=False,
+                    help="hold clipboard pushes while the phone reports a text "
+                         "editor (can stall sync on ColorOS)")
     ap.add_argument("--window-title", default="Phone Link",
                     help="title bar text for the mirror window (default: 'Phone Link')")
     args = ap.parse_args()
@@ -562,8 +577,11 @@ def main() -> int:
     say()
     say("  Clipboard: device -> PC always (scrcpy default)")
     if args.clip_push:
-        say("             PC -> phone automatically on every copy "
+        say("             PC -> phone immediately on every copy "
             "(Ctrl+C here = tap Paste there)")
+        if args.defer_while_typing:
+            say("             deferred while an editor looks focused "
+                "(--defer-while-typing)")
     else:
         say("             PC -> phone only on Ctrl+V inside the window")
     say("  Alt+O  = toggle phone screen on/off    Ctrl+H = home")
@@ -581,7 +599,7 @@ def main() -> int:
     stop = threading.Event()
     if args.clip_push:
         ClipboardPusher(adb, serial, proc.pid, stop,
-                        guard=not args.push_anyway).start()
+                        defer_while_typing=args.defer_while_typing).start()
 
     try:
         return proc.wait()
